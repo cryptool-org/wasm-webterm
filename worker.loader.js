@@ -39,9 +39,11 @@ module.exports = function (source) {
       moduleIds: "deterministic", // share deterministic ids with the main bundle
     },
     externals: {
-      // HACK: Do not bundle the `WasmRunner` module and its dependencies again.
-      //       Instead let the main thread forward it from its bundle when
-      //       instantiating the worker.
+      // HACK: Do not bundle the `WasmRunner` module and its dependencies again
+      //       (custom facility, not "normal" bundler behaviour). Instead let
+      //       the main thread forward them from its bundle when instantiating
+      //       the worker (see src/WasmWebTerm.js and
+      //       docs/worker-module-forwarding.md).
       "./WasmRunner": "global WasmRunner",
     },
     plugins: [

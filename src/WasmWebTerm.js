@@ -14,6 +14,83 @@ import {
 } from "./runners/WasmRunner"
 import WapmFetchUtil from "./WapmFetchUtil"
 
+// module IDs of the `WasmRunner` dependency subtree, injected at build time:
+// the `WasmRunnerManifestPlugin` (see webpack.config.js) replaces the marker
+// literal below with the actual ID list when emitting the final bundle
+const buildTimeRunnerModuleIds = JSON.parse("__WASM_RUNNER_MODULE_IDS__")
+
+// how long to wait for the worker to signal a successful boot before
+// degrading to the prompts fallback (see `_initWorker`)
+const WORKER_BOOT_TIMEOUT = 10000
+
+// get the name of the webpack-require parameter of a module factory. webpack
+// calls factories as `factory(module, exports, __webpack_require__)`, but
+// consuming bundlers may re-minify this package and rename the parameter, so
+// the (former) hardcoded name `r` must not be relied upon anymore
+function factoryRequireParameter(factory) {
+  const parameterList = factory
+    .toString()
+    .match(/^(?:async\s+)?(?:function\s*[\w$]*\s*)?[\w$]*\s*\(([^)]*)\)/)
+  if (parameterList == null) return undefined
+  const names = parameterList[1].split(",").map((name) => name.trim())
+  return names.length > 2 ? names[2] : undefined
+}
+
+// collect the `WasmRunner` module and its dependency subtree from this
+// bundle's webpack module registry (to forward them to the worker)
+function collectRunnerModules() {
+  // preferred: the build-time manifest of module IDs. exact and immune to
+  // minifier changes, as long as this bundle's internals stay intact
+  if (Array.isArray(buildTimeRunnerModuleIds)) {
+    const collected = {}
+    let complete = buildTimeRunnerModuleIds.length > 0
+    for (const id of buildTimeRunnerModuleIds) {
+      if (__webpack_modules__[id] == undefined) complete = false
+      else collected[id] = __webpack_modules__[id]
+    }
+    if (complete) return collected
+    console.warn(
+      "Build-time manifest of the `WasmRunner` subtree does not match this " +
+        "bundle's module registry -> trying a runtime dependency scan"
+    )
+  }
+
+  // fallback: walk the module registry by scanning each factory for calls of
+  // its webpack-require parameter (deriving the parameter name dynamically,
+  // see `factoryRequireParameter`)
+  const scanned = {}
+  const queue = [WasmRunnerID] // start with the `WasmRunner` module
+  while (queue.length > 0) {
+    const id = queue.shift()
+    if (scanned[id] != undefined) continue
+
+    const moduleFactory = __webpack_modules__[id]
+    if (moduleFactory == undefined) continue
+    scanned[id] = moduleFactory
+
+    const requireParameter = factoryRequireParameter(moduleFactory)
+    if (requireParameter == undefined) continue
+    const requirePattern = new RegExp(
+      "\\b" + requireParameter + "\\s*\\(\\s*(\\d+)\\s*\\)",
+      "g"
+    )
+    for (const match of moduleFactory.toString().matchAll(requirePattern))
+      queue.push(match[1])
+  }
+
+  console.warn(
+    "Runtime dependency scan collected " +
+      Object.keys(scanned).length +
+      " modules for the worker" +
+      (Array.isArray(buildTimeRunnerModuleIds)
+        ? " (build-time manifest expected " +
+          buildTimeRunnerModuleIds.length +
+          ")"
+        : "")
+  )
+  return scanned
+}
+
 class WasmWebTerm {
   isRunningCommand
 
@@ -775,41 +852,24 @@ class WasmWebTerm {
         }
       })
 
-      // HACK: Forward all modules for the `WasmRunner`(`PromptsFallback`) to the worker
-      //       instead of bundling them directly. This saves about 90 KiB by not serializing
-      //       these dependencies twice. This works fine, since we already use the identical
-      //       module already as a fallback.
-      const extraModules = {}
+      // HACK: Forward all modules of the `WasmRunner` (`PromptsFallback`) subtree
+      //       to the worker instead of bundling them again (custom facility, not
+      //       "normal" bundler behaviour). Since we already use the identical
+      //       modules on the main thread as a fallback, this avoids serializing
+      //       them twice: ~88 KiB raw / ~68 KiB gzipped measured (see
+      //       docs/worker-module-forwarding.md for the full trade-off analysis
+      //       of the alternatives).
+      let extraModules
       try {
-        const webpackModuleIds = Object.keys(__webpack_modules__)
-        let dependencies = [WasmRunnerID] // start with the `WasmRunner` module
-        for (
-          let dep = dependencies.shift();
-          dep != undefined;
-          dep = dependencies.shift()
-        ) {
-          // put the module into the list of modules to forward
-          const mod = __webpack_modules__[dep]
-          extraModules[dep] = mod
-
-          // parse module for imports of other module dependencies (like `r(MODULE_ID)`)
-          const matches = mod.toString().matchAll(/\br\((\d+)\)/g)
-          for (const match of matches) {
-            if (webpackModuleIds.includes(match[1])) dependencies.push(match[1])
-          }
-        }
+        extraModules = collectRunnerModules()
       } catch (err) {
         // Could not collect the `WasmRunner` module and its dependencies for forwarding
         console.error(
           `Cannot collect the \`WasmRunner\` module and its dependencies for use in the Worker: ${err}`
         )
-        console.error(
-          "Falling back to excuting `WasmRunner` in the PromptsFallback"
-        )
 
         // -> use prompts as fallback
-        this._wasmRunner = new PromptsFallback()
-        this._worker = false
+        this._usePromptsFallback("module collection failed")
         resolve(this._worker)
 
         return
@@ -831,7 +891,34 @@ class WasmWebTerm {
       // init webworker from blob (no separate file, no cross-origin problems)
       this._workerRAW = new Worker(URL.createObjectURL(blob))
       const WasmWorker = wrap(this._workerRAW)
-      this._worker = await new WasmWorker(this._pauseBuffer, this._stdinBuffer)
+
+      // boot handshake: a worker that crashes (or hangs) during initialization
+      // would otherwise leave the terminal dead silently. comlink's constructor
+      // call resolves once the worker is fully booted, so await that (and worker
+      // crash events) with a timeout, degrading to the prompts fallback on error
+      try {
+        const constructed = new WasmWorker(this._pauseBuffer, this._stdinBuffer)
+        const bootFailure = new Promise((resolve, reject) => {
+          this._workerRAW.onerror = (event) =>
+            reject(new Error(event.message || "worker crashed on boot"))
+          setTimeout(
+            () => reject(new Error("worker boot timed out")),
+            WORKER_BOOT_TIMEOUT
+          )
+        })
+        this._worker = await Promise.race([constructed, bootFailure])
+      } catch (err) {
+        console.error(`Cannot boot the WebWorker: ${err}`)
+        this._usePromptsFallback("worker boot failed")
+        resolve(this._worker)
+
+        return
+      }
+
+      // worker booted fine; from now on only log worker errors (a crash during
+      // a running command must not switch the backend silently)
+      this._workerRAW.onerror = (event) =>
+        console.error("WebWorker error:", event.message)
 
       resolve(this._worker) // webworker is now initialized
     })
@@ -846,6 +933,17 @@ class WasmWebTerm {
   _terminateWorker() {
     console.log("called terminate worker")
     this._workerRAW?.terminate()
+  }
+
+  // degrade to executing `WasmRunner` on the main thread instead of the
+  // webworker (used when the worker cannot be booted or fed with modules)
+  _usePromptsFallback(reason) {
+    console.error(
+      `Falling back to executing \`WasmRunner\` in the PromptsFallback (${reason})`
+    )
+    this._terminateWorker()
+    this._worker = false
+    this._wasmRunner = new PromptsFallback()
   }
 
   _waitForOutputPause(pauseDuration = 80, interval = 20) {
