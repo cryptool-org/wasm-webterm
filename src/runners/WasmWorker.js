@@ -1,6 +1,8 @@
 import { expose } from "comlink"
-// HACK: make `WasmRunner` and its dependecies available from the injected modules by the
-//       main thread, instead of importing and bundling them directly.
+// HACK: make `WasmRunner` and its dependencies available from the injected
+//       modules by the main thread, instead of importing and bundling them
+//       directly (custom facility, not "normal" bundler behaviour).
+//       (see src/WasmWebTerm.js and docs/worker-module-forwarding.md)
 import "./ImportInjectedModules"
 import WasmRunner from "./WasmRunner"
 

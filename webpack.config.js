@@ -4,6 +4,7 @@
  */
 
 const webpack = require("webpack")
+const WasmRunnerManifestPlugin = require("./WasmRunnerManifestPlugin")
 
 module.exports = {
   entry: { WasmWebTerm: "./src/WasmWebTerm.js" },
@@ -24,6 +25,10 @@ module.exports = {
     new webpack.DefinePlugin({
       __VERSION__: JSON.stringify(process.env.npm_package_version),
     }),
+    // injects the module IDs of the `WasmRunner` dependency subtree into the
+    // bundle, so it can be forwarded to the worker without runtime parsing
+    // (see WasmRunnerManifestPlugin.js and docs/worker-module-forwarding.md)
+    new WasmRunnerManifestPlugin(),
   ],
   module: {
     rules: [

@@ -1,5 +1,7 @@
-// HACK: Inject all the modules that have been forward from the parent thread into
-//       our own bundle. This has to be done before importing any of these modules.
+// HACK: Inject all the modules that have been forwarded from the parent thread
+//       into our own bundle (custom facility, not "normal" bundler behaviour).
+//       This has to be done before importing any of these modules.
+//       (see src/WasmWebTerm.js and docs/worker-module-forwarding.md)
 const existingModules = Object.keys(__webpack_modules__)
 
 for (const [id, mod] of Object.entries(global._modules)) {
