@@ -7,21 +7,6 @@ const path = require("path")
 const webpack = require("webpack")
 const memfs = require("memfs")
 
-function bytesToBase64DataUrl(bytes, type = "application/octet-stream") {
-  const buffer = Buffer.from(bytes)
-  const encoded = buffer.toString("base64")
-  return `data:${type};base64,${encoded}`
-}
-
-async function compress(bytes, method = "gzip") {
-  const blob = new Blob([bytes])
-  const stream = blob.stream().pipeThrough(new CompressionStream(method))
-  const response = new Response(stream, {
-    headers: { "Content-Type": `application/${method}` },
-  })
-  return response.arrayBuffer()
-}
-
 module.exports = function (source) {
   const inputFilename = "./src/runners/WasmWorker.js"
   const outputFilename = "worker.compiled.js"
@@ -40,8 +25,9 @@ module.exports = function (source) {
     },
     externals: {
       // HACK: Do not bundle the `WasmRunner` module and its dependencies again.
-      //       Instead let the main thread forward it from its bundle when
-      //       instantiating the worker.
+      //       Instead let the main thread forward them from its bundle when
+      //       instantiating the worker (see src/WasmWebTerm.js and
+      //       docs/worker-module-forwarding.md).
       "./WasmRunner": "global WasmRunner",
     },
     plugins: [
@@ -73,7 +59,7 @@ module.exports = function (source) {
 
   return new Promise((resolve, reject) => {
     // compile webworker
-    compiler.run(async (error, stats) => {
+    compiler.run((error, stats) => {
       // exit on errors
       if (error != null) reject(error)
       if (stats?.hasErrors()) reject(stats.compilation.errors)
@@ -84,16 +70,18 @@ module.exports = function (source) {
           "/" + outputFilename,
           "utf-8"
         )
-        const compressed = await compress(compiled, "gzip")
-        const encoded = bytesToBase64DataUrl(compressed, "application/gzip")
         console.log(
           "Worker size:",
           Math.ceil((compiled.length / 1024) * 10) / 10,
-          "KiB,",
-          Math.ceil((encoded.length / 1024) * 10) / 10,
-          "KiB compressed"
+          "KiB (plain string include)"
         )
-        resolve(encoded)
+        // resolve the plain source; webpack's `asset/source` takes care of
+        // escaping it into a JS string constant when inlining. note: this
+        // transfers better than a gzip+base64 data URL, since the plain
+        // source compresses inside the final bundle's gzip/brotli stream
+        // while base64 is near-incompressible (see
+        // docs/worker-module-forwarding.md)
+        resolve(compiled)
       } catch (e) {
         console.error("Errors while compiling with worker.loader.js:", e)
       }

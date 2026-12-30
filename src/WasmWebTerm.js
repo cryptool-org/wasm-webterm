@@ -3,7 +3,6 @@ import { proxy, wrap } from "comlink"
 import { FitAddon } from "xterm-addon-fit"
 import XtermEchoAddon from "local-echo"
 import parse from "shell-quote/parse"
-import { inflate } from "pako" // fallback for DecompressionStream API (free as its used in WapmFetchUtil)
 
 import LineBuffer from "./LineBuffer"
 import History from "./History"
@@ -12,7 +11,12 @@ import {
   default as PromptsFallback,
   MODULE_ID as WasmRunnerID, // get the id of this module in the final webpack bundle
 } from "./runners/WasmRunner"
+import { collectRunnerModules } from "./RunnerModuleCollector"
 import WapmFetchUtil from "./WapmFetchUtil"
+
+// how long to wait for the worker to signal a successful boot before
+// degrading to the prompts fallback (see `_initWorker`)
+const WORKER_BOOT_TIMEOUT = 10000
 
 class WasmWebTerm {
   isRunningCommand
@@ -753,7 +757,12 @@ class WasmWebTerm {
   /* worker execution flow */
 
   _initWorker() {
-    this._worker = new Promise(async (resolve) => {
+    // the boot promise resolves with the worker proxy once the worker is fully
+    // booted, or with `false` if the worker cannot be used (the assignment of
+    // `this._worker` below always happens after the promise ran, so failure
+    // handling must NOT happen inside the promise - a synchronous failure
+    // there would be overwritten by the pending promise)
+    const workerBoot = new Promise(async (resolve) => {
       // init buffers for pausing worker and passing stdin values
       this._pauseBuffer = new Int32Array(
         new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 1)
@@ -762,55 +771,22 @@ class WasmWebTerm {
         new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 1000)
       ) // 1000 chars buffer
 
-      // create blob including webworker and its dependencies
-      const workerSource = fetch(WasmWorkerRAW).then((response) => {
-        if ("DecompressionStream" in self) {
-          const stream = response.body.pipeThrough(
-            new DecompressionStream("gzip")
-          )
-          const decompressed = new Response(stream)
-          return decompressed.text()
-        } else {
-          return response.bytes().then((data) => inflate(data))
-        }
-      })
-
-      // HACK: Forward all modules for the `WasmRunner`(`PromptsFallback`) to the worker
-      //       instead of bundling them directly. This saves about 90 KiB by not serializing
-      //       these dependencies twice. This works fine, since we already use the identical
-      //       module already as a fallback.
-      const extraModules = {}
+      // HACK: Forward all modules of the `WasmRunner` (`PromptsFallback`) subtree
+      //       to the worker instead of bundling them again. Since we already use
+      //       the identical modules on the main thread as a fallback, this
+      //       avoids serializing them twice: ~220 KiB raw / ~65 KiB gzipped
+      //       measured (see docs/worker-module-forwarding.md for the full
+      //       trade-off analysis of the alternatives).
+      let extraModules
       try {
-        const webpackModuleIds = Object.keys(__webpack_modules__)
-        let dependencies = [WasmRunnerID] // start with the `WasmRunner` module
-        for (
-          let dep = dependencies.shift();
-          dep != undefined;
-          dep = dependencies.shift()
-        ) {
-          // put the module into the list of modules to forward
-          const mod = __webpack_modules__[dep]
-          extraModules[dep] = mod
-
-          // parse module for imports of other module dependencies (like `r(MODULE_ID)`)
-          const matches = mod.toString().matchAll(/\br\((\d+)\)/g)
-          for (const match of matches) {
-            if (webpackModuleIds.includes(match[1])) dependencies.push(match[1])
-          }
-        }
+        extraModules = collectRunnerModules(WasmRunnerID)
       } catch (err) {
         // Could not collect the `WasmRunner` module and its dependencies for forwarding
         console.error(
           `Cannot collect the \`WasmRunner\` module and its dependencies for use in the Worker: ${err}`
         )
-        console.error(
-          "Falling back to excuting `WasmRunner` in the PromptsFallback"
-        )
 
-        // -> use prompts as fallback
-        this._wasmRunner = new PromptsFallback()
-        this._worker = false
-        resolve(this._worker)
+        resolve(false) // -> use prompts as fallback (handled below)
 
         return
       }
@@ -824,16 +800,53 @@ class WasmWebTerm {
       }
       prelude += `};self.WasmRunnerID=${WasmRunnerID}\n`
 
-      const blob = new Blob([prelude, await workerSource], {
+      // create blob from the prebuilt worker source (inlined as a plain JS
+      // string by webpack, see worker.loader.js) with the collected modules
+      // prepended
+      const blob = new Blob([prelude, WasmWorkerRAW], {
         type: "application/javascript",
       })
 
       // init webworker from blob (no separate file, no cross-origin problems)
       this._workerRAW = new Worker(URL.createObjectURL(blob))
       const WasmWorker = wrap(this._workerRAW)
-      this._worker = await new WasmWorker(this._pauseBuffer, this._stdinBuffer)
+
+      // boot handshake: a worker that crashes (or hangs) during initialization
+      // would otherwise leave the terminal dead silently. comlink's constructor
+      // call resolves once the worker is fully booted, so await that (and worker
+      // crash events) with a timeout, degrading to the prompts fallback on error
+      try {
+        const constructed = new WasmWorker(this._pauseBuffer, this._stdinBuffer)
+        const bootFailure = new Promise((resolve, reject) => {
+          this._workerRAW.onerror = (event) =>
+            reject(new Error(event.message || "worker crashed on boot"))
+          setTimeout(
+            () => reject(new Error("worker boot timed out")),
+            WORKER_BOOT_TIMEOUT
+          )
+        })
+        this._worker = await Promise.race([constructed, bootFailure])
+      } catch (err) {
+        console.error(`Cannot boot the WebWorker: ${err}`)
+
+        resolve(false) // -> use prompts as fallback (handled below)
+
+        return
+      }
+
+      // worker booted fine; from now on only log worker errors (a crash during
+      // a running command must not switch the backend silently)
+      this._workerRAW.onerror = (event) =>
+        console.error("WebWorker error:", event.message)
 
       resolve(this._worker) // webworker is now initialized
+    })
+
+    // while booting, `this._worker` is the pending boot promise (same as
+    // before); once it settled, a failed boot degrades to the prompts fallback
+    this._worker = workerBoot
+    workerBoot.then((worker) => {
+      if (worker === false) this._usePromptsFallback()
     })
   }
 
@@ -846,6 +859,17 @@ class WasmWebTerm {
   _terminateWorker() {
     console.log("called terminate worker")
     this._workerRAW?.terminate()
+  }
+
+  // degrade to executing `WasmRunner` on the main thread instead of the
+  // webworker (used when the worker cannot be booted or fed with modules)
+  _usePromptsFallback() {
+    console.error(
+      "Falling back to executing `WasmRunner` in the PromptsFallback"
+    )
+    this._terminateWorker()
+    this._worker = false
+    this._wasmRunner = new PromptsFallback()
   }
 
   _waitForOutputPause(pauseDuration = 80, interval = 20) {
