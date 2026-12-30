@@ -40,8 +40,9 @@ module.exports = function (source) {
     },
     externals: {
       // HACK: Do not bundle the `WasmRunner` module and its dependencies again.
-      //       Instead let the main thread forward it from its bundle when
-      //       instantiating the worker.
+      //       Instead let the main thread forward them from its bundle when
+      //       instantiating the worker (see src/WasmWebTerm.js and
+      //       docs/worker-module-forwarding.md).
       "./WasmRunner": "global WasmRunner",
     },
     plugins: [
