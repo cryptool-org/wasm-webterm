@@ -3,7 +3,6 @@ import { proxy, wrap } from "comlink"
 import { FitAddon } from "xterm-addon-fit"
 import XtermEchoAddon from "local-echo"
 import parse from "shell-quote/parse"
-import { inflate } from "pako" // fallback for DecompressionStream API (free as its used in WapmFetchUtil)
 
 import LineBuffer from "./LineBuffer"
 import History from "./History"
@@ -772,23 +771,10 @@ class WasmWebTerm {
         new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 1000)
       ) // 1000 chars buffer
 
-      // create blob including webworker and its dependencies
-      const workerSource = fetch(WasmWorkerRAW).then((response) => {
-        if ("DecompressionStream" in self) {
-          const stream = response.body.pipeThrough(
-            new DecompressionStream("gzip")
-          )
-          const decompressed = new Response(stream)
-          return decompressed.text()
-        } else {
-          return response.bytes().then((data) => inflate(data))
-        }
-      })
-
       // HACK: Forward all modules of the `WasmRunner` (`PromptsFallback`) subtree
       //       to the worker instead of bundling them again. Since we already use
       //       the identical modules on the main thread as a fallback, this
-      //       avoids serializing them twice: ~88 KiB raw / ~68 KiB gzipped
+      //       avoids serializing them twice: ~220 KiB raw / ~65 KiB gzipped
       //       measured (see docs/worker-module-forwarding.md for the full
       //       trade-off analysis of the alternatives).
       let extraModules
@@ -814,7 +800,10 @@ class WasmWebTerm {
       }
       prelude += `};self.WasmRunnerID=${WasmRunnerID}\n`
 
-      const blob = new Blob([prelude, await workerSource], {
+      // create blob from the prebuilt worker source (inlined as a plain JS
+      // string by webpack, see worker.loader.js) with the collected modules
+      // prepended
+      const blob = new Blob([prelude, WasmWorkerRAW], {
         type: "application/javascript",
       })
 
