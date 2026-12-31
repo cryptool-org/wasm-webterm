@@ -135,10 +135,15 @@ concatenated modules. Size decomposition (all on identical sources):
   minifier swap: webpack 5.107 minimized with terser (configured with
   `compress: { passes: 2 }`), whose multi-pass dead-code elimination
   removes ~19 KiB of unused internals from the `@wasmer/wasi` CommonJS
-  wrapper; webpack 5.108+ ships its own minifier that keeps them. setting
-  an explicit `terser-webpack-plugin` with `compress: { passes: 2 }` in
-  webpack.config.js recovers the elimination and lands at 320.7 KiB raw /
-  96.5 KiB gzipped - smaller than any previous build. the deterministic
+  wrapper; webpack 5.108+ ships its own minifier that keeps them. an
+  explicit `terser-webpack-plugin` with `compress: { passes: 2 }` recovers
+  the elimination (320.7 KiB raw / 96.5 KiB gzipped). switching the JS
+  minimizer to swc via the built-in `MinimizerPlugin.swcMinify` (no extra
+  dependency, `@swc/core` is already in use) beats both: 316.4 KiB raw /
+  95.8 KiB gzipped / 74.7 KiB brotli, the same dead-code elimination, and
+  roughly 60x faster full builds than the default minimizer (~1.1 s vs
+  ~70 s; ~2.9 s for the explicit two-pass terser). it is what this package
+  uses now. the deterministic
   module IDs also reshuffle between webpack versions (the forwarding is
   unaffected: the manifest is self-consistent per build).
 

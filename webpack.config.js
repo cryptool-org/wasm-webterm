@@ -4,6 +4,7 @@
  */
 
 const webpack = require("webpack")
+const MinimizerPlugin = require("minimizer-webpack-plugin")
 const WasmRunnerManifestPlugin = require("./WasmRunnerManifestPlugin")
 
 module.exports = {
@@ -15,6 +16,12 @@ module.exports = {
   },
   target: ["web", "es2015"],
   optimization: {
+    // use swc as the JS minimizer instead of the terser default: it performs
+    // the same dead-code elimination on the forwarded @wasmer/wasi wrapper
+    // code, produces the smallest output of all tested minimizers and is
+    // about 60x faster than the default (see
+    // docs/worker-module-forwarding.md for the measurements)
+    minimizer: [new MinimizerPlugin({ minify: MinimizerPlugin.swcMinify })],
     moduleIds: "deterministic", // share deterministic ids with the worker bundle
   },
   plugins: [
