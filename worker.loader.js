@@ -60,10 +60,6 @@ module.exports = function (source) {
       "./WasmRunner": "global WasmRunner",
     },
     plugins: [
-      new webpack.ProvidePlugin({
-        Buffer: ["buffer", "Buffer"],
-        process: "process/browser",
-      }),
       // provide the webpack runtime helpers that factories forwarded from the
       // main bundle may use (see the class comment above)
       new ForwardedModulesRuntimeHelpersPlugin(),
