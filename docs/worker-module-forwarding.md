@@ -94,6 +94,59 @@ empty.
    near-incompressible — so this is smaller *after* transport compression
    and needs no runtime decompression step (see the measurements below).
 
+## Webpack >= 5.110: runtime-helper coupling and its fix
+
+Webpack 5.109 extended module concatenation to CommonJS modules, and 5.110
+changed how concatenated modules that cannot be merged into their importer's
+scope are emitted: wrapped in lazy `__webpack_require__.cw` accessors.
+5.113 additionally emits value-type export bindings through a new array form
+of `__webpack_require__.d`. A bundle's runtime includes such helpers only
+when its own module graph needs them.
+
+That broke the forwarding again, in a new way: the forwarded factories now
+*call* helpers that the worker bundle's runtime never includes (its own small
+module graph does not trigger them), crashing the worker on its first
+require (`Getter must be a function: A`). Neither the manifest nor the
+runtime scan can detect this — the collected module set is graph-consistent,
+only the runtime helpers are missing. This is why the dependency update
+temporarily pinned webpack below 5.110.
+
+The fix uses webpack's own mechanism: `worker.loader.js` includes a small
+plugin (`ForwardedModulesRuntimeHelpersPlugin`) that forces the runtime
+requirements `definePropertyGetters` (including its array form) and
+`concatenationWrap` for the worker build, so its runtime always provides the
+helpers that forwarded factories may use — regardless of what the worker's
+own modules would trigger. With this in place the main bundle keeps all of
+webpack's optimizations (CommonJS concatenation folds the former 19-module
+subtree into 8 forwarded modules), and the webpack version ceiling is lifted.
+
+Re-measured under webpack 5.114.5 with full optimizations: dist 339 KiB
+raw / 101 KiB gzipped / 78 KiB brotli, runtime prelude 245 KiB for the 8
+concatenated modules. Size decomposition (all on identical sources):
+
+- the two forced runtime helpers cost ~0.7 KiB of emitted code (~0.2 KiB
+  raw / ~0.1 KiB gzipped in the dist) — the only size effect of this fix;
+  the emission style itself (concatenation, array-form `.d`) is neutral,
+  concatenation even saves ~0.7 KiB gzipped;
+- the remaining growth vs the webpack 5.107 numbers above (~17 KiB raw /
+  ~2.8 KiB gzipped) is *not* tree-shaking or emission: webpack emits
+  byte-identical module code in both versions (verified with `minimize:
+  false`, the raw outputs differ by ~2 KiB). it comes from the default
+  minifier swap: webpack 5.107 minimized with terser (configured with
+  `compress: { passes: 2 }`), whose multi-pass dead-code elimination
+  removes ~19 KiB of unused internals from the `@wasmer/wasi` CommonJS
+  wrapper; webpack 5.108+ ships its own minifier that keeps them. an
+  explicit `terser-webpack-plugin` with `compress: { passes: 2 }` recovers
+  the elimination (320.7 KiB raw / 96.5 KiB gzipped). switching the JS
+  minimizer to swc via the built-in `MinimizerPlugin.swcMinify` (no extra
+  dependency, `@swc/core` is already in use) beats both: 316.4 KiB raw /
+  95.8 KiB gzipped / 74.7 KiB brotli, the same dead-code elimination, and
+  roughly 60x faster full builds than the default minimizer (~1.1 s vs
+  ~70 s; ~2.9 s for the explicit two-pass terser). it is what this package
+  uses now. the deterministic
+  module IDs also reshuffle between webpack versions (the forwarding is
+  unaffected: the manifest is self-consistent per build).
+
 ## Bundle-size measurements (2026-12, webpack 5.107 / swc)
 
 The first comparison was taken while the worker was still included via a

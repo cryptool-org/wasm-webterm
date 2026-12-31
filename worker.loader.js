@@ -6,6 +6,35 @@
 const path = require("path")
 const webpack = require("webpack")
 const memfs = require("memfs")
+const RuntimeGlobals = require("webpack/lib/runtime/RuntimeGlobals")
+
+/**
+ * The worker bundle's runtime only includes the helpers that its own module
+ * graph requires. The factories forwarded from the main bundle (see
+ * src/WasmWebTerm.js and docs/worker-module-forwarding.md) may use helpers
+ * that the worker's own modules never trigger: `__webpack_require__.cw` for
+ * concatenated modules (webpack >= 5.110) and the array form of
+ * `__webpack_require__.d` for value export bindings (webpack >= 5.113).
+ * This plugin forces those runtime requirements, so the worker runtime
+ * provides them even when its own code would not.
+ */
+class ForwardedModulesRuntimeHelpersPlugin {
+  apply(compiler) {
+    compiler.hooks.compilation.tap(
+      "ForwardedModulesRuntimeHelpersPlugin",
+      (compilation) => {
+        compilation.hooks.additionalTreeRuntimeRequirements.tap(
+          "ForwardedModulesRuntimeHelpersPlugin",
+          (_runtime, requirements) => {
+            requirements.add(RuntimeGlobals.definePropertyGetters)
+            requirements.add(RuntimeGlobals.definePropertyGettersFromArray)
+            requirements.add(RuntimeGlobals.concatenationWrap)
+          }
+        )
+      }
+    )
+  }
+}
 
 module.exports = function (source) {
   const inputFilename = "./src/runners/WasmWorker.js"
@@ -31,10 +60,9 @@ module.exports = function (source) {
       "./WasmRunner": "global WasmRunner",
     },
     plugins: [
-      new webpack.ProvidePlugin({
-        Buffer: ["buffer", "Buffer"],
-        process: "process/browser",
-      }),
+      // provide the webpack runtime helpers that factories forwarded from the
+      // main bundle may use (see the class comment above)
+      new ForwardedModulesRuntimeHelpersPlugin(),
     ],
     module: {
       rules: [
